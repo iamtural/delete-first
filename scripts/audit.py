@@ -35,6 +35,19 @@ def parse_skill_listing(text):
     return out
 
 
+def skill_files():
+    """skill name -> SKILL.md text, from personal skills and installed plugins."""
+    out = {}
+    pats = ["~/.claude/skills/*/SKILL.md", "~/.claude/plugins/cache/**/skills/*/SKILL.md"]
+    for pat in pats:
+        for f in glob.glob(os.path.expanduser(pat), recursive=True):
+            try:
+                out.setdefault(os.path.basename(os.path.dirname(f)), open(f, errors="ignore").read())
+            except OSError:
+                pass
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=30)
@@ -60,6 +73,7 @@ def main():
     latest_agents = None       # (ts, [types])
     latest_instr = None        # (ts, [(path, chars)])
     deferred = set()
+    deferred_by_file = {}      # transcript -> (newest ts, {tool names}) for main sessions
 
     for f in files:
         for line in open(f, errors="ignore"):
@@ -90,6 +104,9 @@ def main():
                     latest_agents = (ts, att.get("addedTypes", []))
             elif at == "deferred_tools_delta":
                 deferred.update(att.get("addedNames", []))
+                if "/subagents/" not in f and not o.get("isSidechain"):
+                    old_ts, names = deferred_by_file.get(f, ("", set()))
+                    deferred_by_file[f] = (max(old_ts, ts), names | set(att.get("addedNames", [])))
             elif at == "instructions":
                 fl = [(x.get("path", "?"), len(x.get("content", ""))) for x in att.get("files", [])]
                 if not latest_instr or ts >= latest_instr[0]:
@@ -142,14 +159,34 @@ def main():
                             "unused_tools": sorted(n for n in v["tools"] if tool_calls[n] == 0)})
     server_rows.sort(key=lambda r: -r["tokens_per_turn"])
 
-    # deferred servers: only names cost context, but count usage per server anyway
-    deferred_servers = collections.Counter(server_of(n) for n in deferred if n.startswith("mcp__"))
-    samples = collections.defaultdict(list)
-    for n in sorted(deferred):
-        if n.startswith("mcp__") and len(samples[server_of(n)]) < 2:
-            samples[server_of(n)].append(n.split("__", 2)[-1])
-    deferred_rows = [{"server": s, "tools": k, "calls": server_calls[s], "example_tools": samples[s]}
-                     for s, k in deferred_servers.most_common()]
+    # deferred servers: only names cost context, but count usage per server anyway.
+    # Connectors get renamed over time (claude_ai_Notion -> <uuid>): only servers in the newest
+    # session count as loaded, and an old name's calls are credited to the current server
+    # whose tool names match it.
+    def tools_by_server(names):
+        out = collections.defaultdict(set)
+        for n in names:
+            if n.startswith("mcp__"):
+                out[server_of(n)].add(n.split("__", 2)[-1])
+        return out
+    all_srv = tools_by_server(deferred)
+    if deferred_by_file:
+        newest_file = max(deferred_by_file, key=lambda k: deferred_by_file[k][0])
+        current = tools_by_server(deferred_by_file[newest_file][1])
+    else:
+        current = all_srv
+    calls = {s_: server_calls[s_] for s_ in current}
+    aliases = collections.defaultdict(list)
+    for old, tools in all_srv.items():
+        if old in current or not tools:
+            continue
+        best = max(current, key=lambda c: len(tools & current[c]), default=None)
+        if best and len(tools & current[best]) >= 0.6 * min(len(tools), len(current[best])):
+            calls[best] += server_calls[old]
+            aliases[best].append(old)
+    deferred_rows = [{"server": s_, "tools": len(t), "calls": calls[s_],
+                      "example_tools": sorted(t)[:2], "also_known_as": aliases.get(s_, [])}
+                     for s_, t in sorted(current.items(), key=lambda kv: -len(kv[1]))]
 
     skill_rows = []
     latest_skills = None
@@ -171,11 +208,22 @@ def main():
             skill_rows.append({"skill": name, "tokens_per_turn": tok(chars), "uses": uses})
     skill_rows.sort(key=lambda r: (r["uses"], -r["tokens_per_turn"]))
 
+    # dependency check: an unused skill that a used skill names is probably a step inside it.
+    # Only hyphenated names are matched, so plain words ("pricing") don't create false links.
+    texts = skill_files()
+    used = [r["skill"].split(":")[-1] for r in skill_rows if r["uses"] > 0]
+    for r in skill_rows:
+        name = r["skill"].split(":")[-1]
+        r["required_by"] = []
+        if r["uses"] == 0 and "-" in name:
+            pat = re.compile(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])")
+            r["required_by"] = [u for u in used if u != name and pat.search(texts.get(u, ""))]
+
     agent_rows = [{"agent": t, "spawns": agent_uses[t]} for t in (latest_agents[1] if latest_agents else [])]
     instr_rows = [{"file": p, "tokens_per_turn": tok(c)} for p, c in (latest_instr[1] if latest_instr else [])]
 
     zero_srv = [r for r in server_rows if r["calls"] == 0 and r["server"] != "builtin"]
-    zero_sk = [r for r in skill_rows if r["uses"] == 0]
+    zero_sk = [r for r in skill_rows if r["uses"] == 0 and not r["required_by"]]
     report = {
         "window_days": a.days, "transcripts": len(files), "sessions": len(sessions),
         "assistant_turns": turns,
@@ -187,6 +235,8 @@ def main():
             "servers_never_called_tokens_per_turn": sum(r["tokens_per_turn"] for r in zero_srv),
             "skills_never_used": [r["skill"] for r in zero_sk],
             "skills_never_used_tokens_per_turn": sum(r["tokens_per_turn"] for r in zero_sk),
+            "skills_unused_but_referenced": {r["skill"]: r["required_by"] for r in skill_rows
+                                             if r["uses"] == 0 and r["required_by"]},
             "agents_never_spawned": [r["agent"] for r in agent_rows if r["spawns"] == 0],
         },
     }
@@ -210,7 +260,8 @@ def print_md(r):
         p(f"> {r['warning']}\n")
     p(f"**Never used, still loaded:** {len(c['servers_never_called'])} MCP servers "
       f"(~{c['servers_never_called_tokens_per_turn']:,} tokens/turn), "
-      f"{len(c['skills_never_used'])} skills (~{c['skills_never_used_tokens_per_turn']:,} tokens/turn), "
+      f"{len(c['skills_never_used'])} skills (~{c['skills_never_used_tokens_per_turn']:,} tokens/turn; "
+      f"{len(c['skills_unused_but_referenced'])} more unused but named by skills you use, check before deleting), "
       f"{len(c['agents_never_spawned'])} agent types.\n")
     p("## Tool servers loaded upfront (full definitions every turn)\n\n| Server | e.g. | Since | Tools | ~Tokens/turn | Calls |\n|---|---|---|---:|---:|---:|")
     for x in r["loaded_servers"]:
@@ -218,9 +269,9 @@ def print_md(r):
     p("\n## Deferred MCP servers (only names in context)\n\n| Server | e.g. | Tools | Calls |\n|---|---|---:|---:|")
     for x in r["deferred_servers"]:
         p(f"| {x['server']} | {', '.join(x['example_tools'])} | {x['tools']} | {x['calls']} |")
-    p("\n## Skills (listing cost)\n\n| Skill | ~Tokens/turn | Uses |\n|---|---:|---:|")
+    p("\n## Skills (listing cost)\n\n| Skill | ~Tokens/turn | Uses | Named by used skills |\n|---|---:|---:|---|")
     for x in r["skills"]:
-        p(f"| {x['skill']} | {x['tokens_per_turn']} | {x['uses']} |")
+        p(f"| {x['skill']} | {x['tokens_per_turn']} | {x['uses']} | {', '.join(x['required_by'])} |")
     p("\n## Agent types\n\n| Agent | Spawns |\n|---|---:|")
     for x in r["agents"]:
         p(f"| {x['agent']} | {x['spawns']} |")

@@ -19,18 +19,35 @@ Never used, still loaded: 3 servers (~12K tokens/turn), 115 skills
 
 Then the skill makes you name an owner for every item (law, a real failure, you, or nobody), proposes deletes with an exact undo, and keeps an add-back log. If you never add anything back, you didn't delete enough.
 
-## Run it
+## Install
 
 ```bash
-python3 scripts/audit.py --days 30 --md
+git clone https://github.com/iamtural/delete-first ~/.claude/skills/delete-first
 ```
 
-Standard library only. It reads `~/.claude/projects/**/*.jsonl` and sends nothing anywhere.
+Then, in Claude Code, say **"delete-first"** or **"what can I delete?"**. For Codex, clone into `~/.codex/skills/delete-first` instead.
 
-As a skill: put this folder in `~/.claude/skills/delete-first` and say "delete-first" or "what can I delete?".
+Or just run the audit:
+
+```bash
+python3 ~/.claude/skills/delete-first/scripts/audit.py --days 30 --md
+```
+
+Standard library only. It reads `~/.claude/projects/**/*.jsonl` and sends nothing anywhere. It deletes nothing: the skill proposes, you decide, and every delete comes with an undo.
+
+## What happened on the first real setup
+
+13 items deleted (4 plugins/tools, 9 skills). Three more skills looked unused but were required steps inside skills in daily use, so they stayed (that's why the dependency check exists). One CLAUDE.md rule pointed to a skill that never ran in 30 days, so the rule now has a hook.
 
 ## Limits (v0)
 
 - Claude Code transcripts only. For other agents, the skill guides a manual pass.
 - Token counts are estimates (chars/4), and most of them are cache reads. The main cost is context space and attention, not dollars.
 - Rules in CLAUDE.md can't be judged from logs alone, so the skill asks you about those.
+- The dependency check finds skills *named* by skills you use. Whether the reference is a required step or just a mention is for the skill to read, not the script.
+
+## Credit
+
+The five steps are Elon Musk's "algorithm", as told in Walter Isaacson's *Elon Musk* (2023). Step 1's test (real requirements come from the law and physics) is Jon McNeill's. This repo only points them at agent setups.
+
+MIT licensed.
