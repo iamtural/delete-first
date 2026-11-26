@@ -56,6 +56,8 @@ Verdicts: **Delete**, **Keep**, **Too new**, or **Ask** (only when one question 
 
 Rules:
 - Delete the whole unit when possible: a plugin with 36 unused skills is one delete, not 36.
+- **Check dependencies before proposing a skill delete.** Search the kept skills for its name. If a skill that does get used invokes it as a required step, the verdict is Keep, with that skill as the owner. Zero direct uses doesn't mean unused.
+- Plugin servers stuck in needs-auth or failed still cost context: their names are listed every session. Count them with the plugin.
 - Flag duplicates: two servers doing the same job (two Chrome connectors, a connector and a local MCP for the same service). Keep the one that gets calls.
 - **If nothing ends up on the add-back list later, you didn't delete enough.** Aim to propose more than feels comfortable. Each delete is cheap to undo.
 - For every Delete, give the exact undo: the uninstall/disable command or setting, and how to re-add it.
